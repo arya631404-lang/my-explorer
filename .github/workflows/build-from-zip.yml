@@ -1,0 +1,84 @@
+name: Build LocalShelf APKs from ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Extract LocalShelf source ZIP
+        id: source
+        run: |
+          python3 - <<'PY'
+          import os
+          import stat
+          import tempfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          repo = Path(os.environ['GITHUB_WORKSPACE'])
+          names = ('LocalShelf-GitHub.zip', 'LocalShelf-source.zip')
+          archive = next((repo / name for name in names if (repo / name).is_file()), None)
+          if archive is None:
+              raise SystemExit('Upload LocalShelf-GitHub.zip or LocalShelf-source.zip to the repository root.')
+
+          dest = Path(tempfile.mkdtemp(prefix='localshelf-', dir=os.environ['RUNNER_TEMP']))
+          with ZipFile(archive) as zip_file:
+              entries = zip_file.infolist()
+              if len(entries) > 10000 or sum(entry.file_size for entry in entries) > 200 * 1024**2:
+                  raise SystemExit('Source ZIP exceeds the extraction limit.')
+              seen = set()
+              for entry in entries:
+                  name = entry.filename.rstrip('/')
+                  mode = (entry.external_attr >> 16) & 0o170000
+                  if ('\\' in name or any(part in ('', '.', '..') for part in name.split('/'))
+                          or mode not in (0, stat.S_IFREG, stat.S_IFDIR) or name in seen):
+                      raise SystemExit(f'Invalid entry in source ZIP: {entry.filename!r}')
+                  seen.add(name)
+              zip_file.extractall(dest)
+
+          required = ('settings.gradle.kts', 'build.gradle.kts', 'app/build.gradle.kts')
+          roots = [p for p in (dest, *dest.iterdir()) if p.is_dir() and all((p / f).is_file() for f in required)]
+          if len(roots) != 1:
+              raise SystemExit('Expected one Gradle project at the ZIP root or inside one top-level folder.')
+          print(f'Building {archive.name} from {roots[0]}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'project_dir={roots[0]}', file=output)
+          PY
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.4.1'
+      - name: Install Android SDK 36
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdkmanager" --licenses >/dev/null)
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Test and build APKs
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle --no-daemon --stacktrace :app:testScopedDebugUnitTest :app:assembleScopedDebug :app:assembleFullDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalShelf-Scoped-Debug
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/scoped/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalShelf-Full-Debug
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/full/debug/*.apk
+          if-no-files-found: error
